@@ -80,15 +80,40 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(est["key"], "est:2026-12-07")
         self.assertEqual(est["note"], "Stripe estimate: 2 sales on 2 Dec, 3 Dec, expected Mon 7 Dec")
 
-    def test_no_estimates_for_manual_payouts(self):
-        manual = [dict(p, automatic=False) for p in HISTORY]
+    def test_no_estimates_for_rare_manual_payouts(self):
+        manual = [dict(p, automatic=False) for p in HISTORY[:2]]
         self.assertEqual(self.plan(manual, [sale(2831, (2026, 12, 2), (2026, 12, 4))]), [])
+
+    def test_regular_payouts_by_hand_get_estimates_too(self):
+        # Paid out by hand every few days, arriving the same day it is made.
+        by_hand = [payout(f"po_h{i}", 2880, (2026, 11, 20 + 3 * i), status="paid",
+                          created=(2026, 11, 20 + 3 * i), automatic=False) for i in range(3)]
+        balance = {"available": [{"amount": 0, "currency": "eur"}], "pending": []}
+        [est] = plan_upcoming([], balance, [sale(2880, (2026, 12, 2), (2026, 12, 8)),
+                                            sale(2831, (2026, 12, 3), (2026, 12, 8))],
+                              TODAY, recent=by_hand)
+        self.assertEqual(est["amount"], Decimal("57.11"))
+        self.assertEqual(est["date"], datetime.date(2026, 12, 8))  # same-day lag
+
+    def test_two_payouts_by_hand_are_not_regular(self):
+        by_hand = [payout(f"po_h{i}", 2880, (2026, 11, 25 + i), status="paid",
+                          created=(2026, 11, 25 + i), automatic=False) for i in range(2)]
+        balance = {"available": [], "pending": []}
+        self.assertEqual(plan_upcoming([], balance, [sale(2880, (2026, 12, 2), (2026, 12, 8))],
+                                       TODAY, recent=by_hand), [])
+
+    def test_payouts_by_hand_long_ago_are_not_regular(self):
+        old = [payout(f"po_o{i}", 2880, (2026, 10, 1 + i), status="paid",
+                      created=(2026, 10, 1 + i), automatic=False) for i in range(5)]
+        balance = {"available": [], "pending": []}
+        self.assertEqual(plan_upcoming([], balance, [sale(2880, (2026, 12, 2), (2026, 12, 8))],
+                                       TODAY, recent=old), [])
 
     def test_no_estimates_before_stripe_ever_paid_out(self):
         self.assertEqual(self.plan([], [sale(2831, (2026, 12, 2), (2026, 12, 4))], available=1000), [])
 
     def test_manual_payout_history_outside_the_window_still_counts(self):
-        manual = [dict(p, automatic=False) for p in HISTORY]
+        manual = [dict(p, automatic=False) for p in HISTORY[:2]]
         balance = {"available": [{"amount": 1000, "currency": "eur"}]}
         self.assertEqual(plan_upcoming([], balance, [], TODAY, recent=manual), [])
 

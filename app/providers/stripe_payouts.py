@@ -34,6 +34,10 @@ PAYOUT_LOOKBACK_DAYS = 10
 # is about two weeks).
 PENDING_LOOKBACK_DAYS = 30
 DEFAULT_PAYOUT_DAYS = 2
+# Payouts made by hand count as regular (so estimates are made) with at least
+# this many paid in the last REGULAR_WINDOW_DAYS.
+REGULAR_PAYOUTS = 3
+REGULAR_WINDOW_DAYS = 30
 OPEN_PAYOUT = ("pending", "in_transit")
 GONE_PAYOUT = ("failed", "canceled")
 
@@ -168,12 +172,23 @@ def _payout_currency(payouts, balance):
     return "eur"
 
 
+def _pays_out_regularly(recent, today):
+    """Stripe pays out by itself, or the person pays out by hand often enough
+    (REGULAR_PAYOUTS in REGULAR_WINDOW_DAYS) that pending sales will follow."""
+    if any(p.get("automatic") for p in recent):
+        return True
+    since = today - datetime.timedelta(days=REGULAR_WINDOW_DAYS)
+    paid = [p for p in recent if p.get("status") == "paid" and p.get("created")
+            and _day(p["created"]) >= since]
+    return len(paid) >= REGULAR_PAYOUTS
+
+
 def _payout_lag_days(payouts):
-    """Days from Stripe making an automatic payout to the bank getting it."""
-    lags = [(_day(p["arrival_date"]) - _day(p["created"])).days
-            for p in payouts
-            if p.get("automatic") and p.get("status") == "paid"
-            and p.get("arrival_date") and p.get("created")]
+    """Days from a payout being made to the bank getting it: automatic payouts
+    when there are any, else the ones made by hand."""
+    paid = [p for p in payouts if p.get("status") == "paid" and p.get("arrival_date") and p.get("created")]
+    automatic = [p for p in paid if p.get("automatic")]
+    lags = [(_day(p["arrival_date"]) - _day(p["created"])).days for p in (automatic or paid)]
     lags = [d for d in lags if 0 <= d <= 14]
     return int(statistics.median(lags)) if lags else DEFAULT_PAYOUT_DAYS
 
@@ -203,9 +218,10 @@ def plan_upcoming(payouts, balance, txns, today, recent=None):
                         "status": status,
                         "note": f"Stripe payout on its way, arrives {short_day(arrives)}"})
 
-    # Estimates only make sense when Stripe pays out by itself. With no payout
-    # yet there is nothing to say when money would arrive, so none either.
-    if not any(p.get("automatic") for p in recent):
+    # Estimates only make sense when payouts come regularly: Stripe pays out by
+    # itself, or the person pays out by hand often. With no payout yet there is
+    # nothing to say when money would arrive, so none either.
+    if not _pays_out_regularly(recent, today):
         for row in out:
             row["currency"] = (currency or "eur").upper()
         return out
