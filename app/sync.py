@@ -113,7 +113,11 @@ def _run_impl(trigger: str):
 
     sf_data = _prefetch_simplefin_data(all_tokens) if any(t.get("provider") == "simplefin" for t in all_tokens) else {}
 
-    for i, tokens in enumerate(all_tokens):
+    # Stripe payouts go last: a deposit the banks just sent takes its Stripe row
+    # over first, so what's left to plan is what is still on its way.
+    payout_tokens = [t for t in all_tokens if t.get("sync_mode") == "payouts"]
+    bank_tokens = [t for t in all_tokens if t.get("sync_mode") != "payouts"]
+    for i, tokens in enumerate(bank_tokens):
         if i > 0:
             time.sleep(2)
         sync_mode = tokens.get("sync_mode")
@@ -135,6 +139,13 @@ def _run_impl(trigger: str):
         errors.extend(token_errors)
         balance_lines.extend(token_balance_lines)
         if token_errors:
+            failed_accounts += 1
+
+    for tokens in payout_tokens:
+        success, count, message = _sync_payouts_token(tokens, category_rules)
+        total_written += count
+        if not success:
+            errors.append(message)
             failed_accounts += 1
 
     # 11. Log and notify
@@ -410,7 +421,7 @@ def _sync_enablebanking_token(tokens: dict, category_rules: dict) -> tuple[int, 
     except Exception as e:
         logger.warning("Could not fetch balance for %s: %s", bank_label, e)
 
-    for tx in new_transactions:
+    for tx in _stripe_first(new_transactions, _counterparty_name):
         try:
             normalised = _normalise(tx, category_rules=category_rules)
             if not normalised["date"]:
@@ -422,7 +433,8 @@ def _sync_enablebanking_token(tokens: dict, category_rules: dict) -> tuple[int, 
             normalised["bank_name"] = tokens.get("bank_name", "")
             if current_balance is not None:
                 normalised["balance"] = current_balance
-            notion_page_id = notion.write_transaction(normalised)
+            notion_page_id = (_claim_payout_row(token_id, normalised)
+                              or notion.write_transaction(normalised))
             db.upsert_transaction(
                 tx_id=_scoped_canonical_tx_id(account_uid, tx),
                 notion_page_id=notion_page_id,
@@ -437,6 +449,297 @@ def _sync_enablebanking_token(tokens: dict, category_rules: dict) -> tuple[int, 
     diag.detail("notion", f"{diag.bank_label(tokens)}: {_plural(written, 'page', 'pages')} added")
 
     return written, errors, balance_lines
+
+
+# ---------------------------------------------------------------------------
+# Stripe payouts
+# ---------------------------------------------------------------------------
+# A Stripe connection adds what Stripe is paying out to Notion ahead of the
+# bank, as pages for the bank it pays into. When that bank sends the deposit,
+# the deposit takes the same page over (_claim_payout_row) instead of adding a
+# second one. payout_rows remembers each page until then.
+
+PAYOUT_STATUS = {"payout": "Expected", "estimate": "Estimate"}
+PAYOUT_NOTE_PREFIXES = ("Stripe payout on its way", "Stripe estimate:")
+PAYOUT_MERCHANT = "Stripe"
+# A deposit this many days from a row's date, of exactly its amount, takes it over.
+PAYOUT_MATCH_DAYS = 3
+# How far apart a reused page may be: an estimate turning into its payout.
+PAYOUT_REUSE_DAYS = 4
+# A row no deposit took over (its bank isn't synced, say) stops being looked
+# after this long after its day; the page stays in Notion as it is.
+PAYOUT_FORGET_DAYS = 30
+
+
+def _stripe_first(transactions, describe):
+    """Deposits that say Stripe first, so they take a Stripe row before an
+    unrelated credit of the same amount could."""
+    return sorted(transactions, key=lambda t: 0 if "stripe" in (describe(t) or "").lower() else 1)
+
+
+def _cents(amount) -> int:
+    return int((Decimal(str(amount)) * 100).quantize(Decimal(1)))
+
+
+def _day(value):
+    return datetime.strptime(value[:10], "%Y-%m-%d").date()
+
+
+def _claim_payout_row(landing_token_id, tx: dict):
+    """Let a bank deposit take over the Stripe row waiting for it.
+
+    tx is a normalised bank transaction about to be written. When it is money
+    in, in the row's currency, of exactly the row's amount and within
+    PAYOUT_MATCH_DAYS of its date, the Stripe page is updated in place (bank
+    date, status, wording in Reference and Transaction ID; Merchant stays
+    Stripe and the Category stays as it is) and its id returned. None otherwise.
+    """
+    if tx.get("direction") != "in" or not tx.get("date"):
+        return None
+    stripe_ids = {t["id"] for t in db.get_all_tokens()
+                  if t.get("sync_mode") == "payouts" and t.get("target_token_id") == landing_token_id}
+    if not stripe_ids:
+        return None
+    try:
+        day, cents = _day(tx["date"]), _cents(tx.get("amount", 0))
+    except (ValueError, InvalidOperation):
+        return None
+    currency = (tx.get("currency") or "").upper()
+    best = None
+    for row in db.get_payout_rows():
+        if row["token_id"] not in stripe_ids or row["done"] or not row["notion_page_id"]:
+            continue
+        if (row["currency"] or "").upper() != currency or _cents(row["amount"]) != cents:
+            continue
+        distance = abs((_day(row["date"]) - day).days)
+        if distance <= PAYOUT_MATCH_DAYS and (best is None or distance < best[0]):
+            best = (distance, row)
+    if best is None:
+        return None
+    row = best[1]
+    wording = tx.get("merchant") or ""
+    if tx.get("reference") and tx["reference"] != wording:
+        wording = f"{wording} · {tx['reference']}" if wording else tx["reference"]
+    props = {
+        "Date": {"date": {"start": tx["date"]}},
+        "Status": {"select": {"name": tx.get("status", "Cleared")}},
+        "Reference": {"rich_text": [{"text": {"content": wording[:1900]}}]},
+        "Transaction ID": {"rich_text": [{"text": {"content": tx.get("tx_id", "")}}]},
+        "Bank": {"rich_text": [{"text": {"content": tx.get("bank_name", "")}}]},
+    }
+    if tx.get("balance") is not None:
+        props["Balance"] = {"number": tx["balance"]}
+    notion.update_page(row["notion_page_id"], props)
+    db.save_payout_row(row["token_id"], row["key"], row["notion_page_id"], tx["date"],
+                       row["amount"], row["currency"], done=True)
+    logger.info("A deposit took over Stripe row %s", row["key"])
+    return row["notion_page_id"]
+
+
+def _payout_props(u, bank_name):
+    return {
+        "Date": {"date": {"start": u["date"].isoformat()}},
+        "Amount": {"number": float(u["amount"])},
+        "Status": {"select": {"name": PAYOUT_STATUS[u["kind"]]}},
+        "Reference": {"rich_text": [{"text": {"content": u["note"]}}]},
+        "Transaction ID": {"rich_text": [{"text": {"content": u["key"] if u["kind"] == "payout" else ""}}]},
+        "Bank": {"rich_text": [{"text": {"content": bank_name}}]},
+    }
+
+
+def _page_text(page, column):
+    prop = (page or {}).get("properties", {}).get(column) or {}
+    parts = prop.get("rich_text") or prop.get("title") or []
+    return "".join((p.get("plain_text") or (p.get("text") or {}).get("content") or "") for p in parts)
+
+
+def _already_in_notion(u, own_pages, any_merchant):
+    """A page for this money that Klartion did not add as a Stripe row: the bank
+    deposit synced before Stripe was connected, or one typed by hand."""
+    lo = (u["date"] - timedelta(days=PAYOUT_MATCH_DAYS)).isoformat()
+    hi = (u["date"] + timedelta(days=PAYOUT_MATCH_DAYS)).isoformat()
+    for page in notion.find_money_in(float(u["amount"]), lo, hi):
+        if page.get("id") in own_pages:
+            continue
+        if (page.get("properties", {}).get("Direction", {}).get("select") or {}).get("name") == "out":
+            continue
+        if any_merchant or "stripe" in _page_text(page, "Merchant").lower():
+            return page
+    return None
+
+
+def _apply_payout_rows(token_id, bank_name, upcoming, today, category):
+    """Make one Stripe connection's Notion pages match what Stripe says is coming.
+
+    Rows a deposit took over, or that were deleted in Notion, are done and
+    never touched again. Returns (added, changed, removed).
+    """
+    rows = {r["key"]: r for r in db.get_payout_rows(token_id)}
+    pages = {}
+    for key, row in rows.items():
+        if row["done"]:
+            continue
+        page = notion.page_is_live(row["notion_page_id"]) if row["notion_page_id"] else None
+        if not page:
+            row["done"] = 1
+            db.save_payout_row(token_id, key, row["notion_page_id"], row["date"], row["amount"],
+                               row["currency"], done=True)
+        else:
+            pages[key] = page if isinstance(page, dict) else {}
+    own_pages = {r["notion_page_id"] for r in rows.values() if r["notion_page_id"]}
+
+    added = changed = removed = 0
+    wanted = {u["key"]: u for u in upcoming if u["kind"] != "gone"}
+    gone = {u["key"] for u in upcoming if u["kind"] == "gone"}
+    # Rows whose entry vanished: an estimate that became a payout, or moved day.
+    spare = [k for k, r in rows.items()
+             if not r["done"] and k not in wanted and (k.startswith("est:") or k in gone)]
+
+    for key, u in sorted(wanted.items(), key=lambda kv: kv[1]["date"]):
+        row = rows.get(key)
+        if row and row["done"]:
+            continue
+        page_id = row["notion_page_id"] if row else None
+        page = pages.get(key)
+        if page_id is None and spare:
+            near = min(spare, key=lambda k: abs((_day(rows[k]["date"]) - u["date"]).days))
+            if abs((_day(rows[near]["date"]) - u["date"]).days) <= PAYOUT_REUSE_DAYS:
+                spare.remove(near)
+                page_id, page = rows[near]["notion_page_id"], pages.get(near)
+                db.delete_payout_row(token_id, near)
+                rows.pop(near)
+                row = {"date": None, "amount": None, "currency": None}
+        if page_id is None:
+            match = _already_in_notion(u, own_pages, any_merchant=(u["kind"] == "payout"))
+            if match is not None:
+                db.save_payout_row(token_id, key, match["id"], u["date"].isoformat(), u["amount"],
+                                   u["currency"], done=True)
+                continue
+            page_id = notion.write_transaction({
+                "tx_id": key if u["kind"] == "payout" else "",
+                "date": u["date"].isoformat(),
+                "amount": float(u["amount"]),
+                "currency": u["currency"],
+                "merchant": PAYOUT_MERCHANT,
+                "category": category,
+                "reference": u["note"],
+                "direction": "in",
+                "status": PAYOUT_STATUS[u["kind"]],
+                "bank_name": bank_name,
+            })
+            # Saved straight away: Notion has no transactions, and a page made
+            # but not remembered would get a twin on the next sync.
+            db.save_payout_row(token_id, key, page_id, u["date"].isoformat(), u["amount"], u["currency"])
+            own_pages.add(page_id)
+            added += 1
+            continue
+        same = (row.get("date") == u["date"].isoformat()
+                and row.get("amount") is not None and _cents(row["amount"]) == _cents(u["amount"])
+                and row.get("key", key) == key and _page_text(page, "Reference") == u["note"])
+        if not same:
+            props = _payout_props(u, bank_name)
+            reference = _page_text(page, "Reference")
+            if reference and not reference.startswith(PAYOUT_NOTE_PREFIXES):
+                props.pop("Reference")  # the person wrote their own
+            notion.update_page(page_id, props)
+            changed += 1
+        db.save_payout_row(token_id, key, page_id, u["date"].isoformat(), u["amount"], u["currency"])
+
+    # What's left: estimates that came to nothing (a refund) and payouts that
+    # failed or were canceled. Payouts merely too old to be read stay.
+    for key in spare:
+        notion.archive_page(rows[key]["notion_page_id"])
+        db.delete_payout_row(token_id, key)
+        rows.pop(key)
+        removed += 1
+
+    # A payout that has arrived but that no deposit took over (the deposit was
+    # further off than the match allows, or came in two parts): when the bank's
+    # own page for it is there, this row would count the money twice.
+    for row in db.get_payout_rows(token_id):
+        key = row["key"]
+        if row["done"] or key in wanted or key.startswith("est:") or not row["notion_page_id"]:
+            continue
+        if _day(row["date"]) >= today:
+            continue
+        u = {"amount": Decimal(row["amount"]), "date": _day(row["date"])}
+        if _already_in_notion(u, own_pages, any_merchant=True) is not None:
+            notion.archive_page(row["notion_page_id"])
+            db.save_payout_row(token_id, key, row["notion_page_id"], row["date"], row["amount"],
+                               row["currency"], done=True)
+            removed += 1
+
+    cutoff = (today - timedelta(days=PAYOUT_FORGET_DAYS)).isoformat()
+    for row in db.get_payout_rows(token_id):
+        if (row["date"] or "") < cutoff:
+            db.delete_payout_row(token_id, row["key"])
+    return added, changed, removed
+
+
+def remove_payout_rows(token_id) -> int:
+    """Take a Stripe connection's rows that no deposit took over out of Notion.
+
+    For Disconnect, and before pointing it at another bank: left behind they
+    would be money that never comes. Rows a deposit took over stay, and so does
+    a row whose Reference the person rewrote. Returns how many were removed.
+    """
+    removed = 0
+    for row in db.get_payout_rows(token_id):
+        if row["done"] or not row["notion_page_id"]:
+            continue
+        try:
+            page = notion.page_is_live(row["notion_page_id"])
+            if page and _page_text(page, "Reference").startswith(PAYOUT_NOTE_PREFIXES):
+                notion.archive_page(row["notion_page_id"])
+                removed += 1
+        except Exception as e:
+            logger.warning("Could not remove Stripe row %s: %s", row["key"], diag.error_name(e))
+    for row in db.get_payout_rows(token_id):
+        db.delete_payout_row(token_id, row["key"])
+    return removed
+
+
+def _sync_payouts_token(tokens: dict, category_rules: dict):
+    """Add what Stripe is paying out to Notion, for the bank it pays into.
+    Returns (success, pages added or changed, message)."""
+    from .providers import get_provider
+
+    token_id = tokens["id"]
+    label = tokens.get("bank_name") or "Stripe"
+    target = db.get_token_by_id(tokens.get("target_token_id")) if tokens.get("target_token_id") else None
+    if not target or target.get("sync_mode") in ("balance", "payouts"):
+        msg = (f"{label}: the bank Stripe pays into isn't connected any more. "
+               "Choose another one on the Bank page.")
+        diag.note("bank", "Stripe: the bank it pays into isn't connected", error=True)
+        return False, 0, msg
+    provider = get_provider(tokens.get("provider") or "stripe")
+    try:
+        credentials = crypto.decrypt_credentials(tokens.get("provider_credentials", ""))
+    except Exception as e:
+        logger.error("Failed to decrypt credentials for %s: %s", label, e)
+        return False, 0, f"{label}: Could not decrypt credentials"
+    try:
+        upcoming = provider.upcoming(credentials)
+    except Exception as e:
+        logger.error("Could not read payouts from %s: %s", label, diag.redact_basic(str(e)))
+        diag.note("bank", f"Stripe: payouts not read ({diag.error_name(e)})", error=True)
+        return False, 0, f"{label}: Could not read payouts from Stripe: {diag.redact_basic(str(e))}"
+    diag.note("bank", f"Stripe: {sum(u['kind'] == 'payout' for u in upcoming)} payouts, "
+                      f"{sum(u['kind'] == 'estimate' for u in upcoming)} estimates")
+    today = datetime.now(timezone.utc).date()
+    category = (category_rules or {}).get(PAYOUT_MERCHANT, "Uncategorised")
+    try:
+        added, changed, removed = _apply_payout_rows(token_id, target.get("bank_name", ""),
+                                                     upcoming, today, category)
+    except Exception as e:
+        logger.error("Could not write Stripe payouts to Notion: %s", e)
+        diag.note("notion", f"Stripe: could not write payouts ({diag.error_name(e)})", error=True)
+        return False, 0, f"{label}: Could not write to Notion: {e}"
+    db.update_token_fields(token_id, last_sync_at=datetime.now(timezone.utc).isoformat())
+    logger.info("Stripe payouts: %d added, %d changed, %d removed", added, changed, removed)
+    diag.note("notion", f"Stripe: {added} added, {changed} changed, {removed} removed")
+    _stats["new"] += added
+    return True, added + changed, "OK"
 
 
 def _simplefin_access_url_hash(access_url: str) -> str:
@@ -693,7 +996,7 @@ def _sync_simplefin_token(tokens: dict, category_rules: dict, sf_data: dict) -> 
             except (InvalidOperation, ValueError, TypeError):
                 current_balance = None
 
-    for tx in new_transactions:
+    for tx in _stripe_first(new_transactions, lambda t: t.get("description") or ""):
         try:
             normalised = _normalise_simplefin(tx, account, category_rules=category_rules)
             normalised["bank_name"] = bank_label
@@ -701,7 +1004,8 @@ def _sync_simplefin_token(tokens: dict, category_rules: dict, sf_data: dict) -> 
                 normalised["balance"] = current_balance
             scoped = f"{prefix}{tx['id']}"
             normalised["tx_id"] = scoped
-            notion_page_id = notion.write_transaction(normalised)
+            notion_page_id = (_claim_payout_row(token_id, normalised)
+                              or notion.write_transaction(normalised))
             db.upsert_transaction(
                 tx_id=scoped,
                 notion_page_id=notion_page_id,

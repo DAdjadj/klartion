@@ -72,6 +72,8 @@ def _parse_iso(value):
 def redact_basic(text):
     """The redaction Download log has always applied: IBANs, email addresses and
     Enable Banking account dumps."""
+    # Stripe keys (Stripe payouts): keep the kind, never the secret part
+    text = re.sub(r'\b((?:rk|sk|pk)_(?:live|test)_)[A-Za-z0-9]+', r'\1[redacted]', text)
     text = re.sub(r'\b([A-Z]{2}\d{2})\w{4,}(\w{4})\b', r'\1****\2', text)
     text = re.sub(r'\b(\w{2})\w*(@\w+\.\w+)', r'\1***\2', text)
     text = re.sub(r"\[?\{'account_id':.*?\}\]?", '[account data redacted]', text)

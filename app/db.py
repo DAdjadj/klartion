@@ -99,6 +99,25 @@ def init():
         conn.execute("ALTER TABLE tokens ADD COLUMN provider_connection_id TEXT")
     except sqlite3.OperationalError:
         pass
+    try:
+        # Stripe payouts: the token of the bank Stripe pays into.
+        conn.execute("ALTER TABLE tokens ADD COLUMN target_token_id INTEGER")
+    except sqlite3.OperationalError:
+        pass
+    # Stripe payout rows Klartion added to Notion, until a deposit takes them
+    # over (done) or they are forgotten. key is the payout id or est:<day>.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS payout_rows (
+            token_id        INTEGER NOT NULL,
+            key             TEXT NOT NULL,
+            notion_page_id  TEXT,
+            date            TEXT,
+            amount          TEXT,
+            currency        TEXT,
+            done            INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (token_id, key)
+        )
+    """)
     rows = conn.execute("SELECT id FROM tokens WHERE license_seat_id IS NULL OR license_seat_id = ''").fetchall()
     for row in rows:
         conn.execute("UPDATE tokens SET license_seat_id = ? WHERE id = ?", (str(uuid.uuid4()), row["id"]))
@@ -159,6 +178,7 @@ def clear_tokens(user_id="default"):
 def clear_token_by_id(token_id):
     conn = get_conn()
     conn.execute("DELETE FROM tokens WHERE id = ?", (token_id,))
+    conn.execute("DELETE FROM payout_rows WHERE token_id = ?", (token_id,))
     conn.commit()
     conn.close()
 
@@ -216,6 +236,49 @@ def save_provider_token(bank_name, provider, provider_credentials, user_id="defa
     return cur.lastrowid
 
 
+def save_payout_token(bank_name, provider, provider_credentials, target_token_id, user_id="default"):
+    """Save a Stripe payouts connection, pointed at the bank token it pays into."""
+    conn = get_conn()
+    cur = conn.execute("""
+        INSERT INTO tokens (user_id, bank_name, bank_country, provider, provider_credentials, sync_mode, license_seat_id, target_token_id)
+        VALUES (?, ?, '', ?, ?, 'payouts', ?, ?)
+    """, (user_id, bank_name, provider, provider_credentials, str(uuid.uuid4()), target_token_id))
+    conn.commit()
+    conn.close()
+    return cur.lastrowid
+
+
+def get_payout_rows(token_id=None):
+    """Stripe payout rows, for one Stripe connection or all of them."""
+    conn = get_conn()
+    if token_id is None:
+        rows = conn.execute("SELECT * FROM payout_rows").fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM payout_rows WHERE token_id = ?", (token_id,)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def save_payout_row(token_id, key, notion_page_id, date, amount, currency, done=False):
+    conn = get_conn()
+    conn.execute("""
+        INSERT INTO payout_rows (token_id, key, notion_page_id, date, amount, currency, done)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(token_id, key) DO UPDATE SET
+            notion_page_id = excluded.notion_page_id, date = excluded.date,
+            amount = excluded.amount, currency = excluded.currency, done = excluded.done
+    """, (token_id, key, notion_page_id, date, str(amount), currency, 1 if done else 0))
+    conn.commit()
+    conn.close()
+
+
+def delete_payout_row(token_id, key):
+    conn = get_conn()
+    conn.execute("DELETE FROM payout_rows WHERE token_id = ? AND key = ?", (token_id, key))
+    conn.commit()
+    conn.close()
+
+
 def save_simplefin_token(bank_name, bank_country, provider_account_id, provider_credentials, user_id="default", start_sync_date="", provider_connection_id=""):
     """Save a SimpleFIN token row. One row per linked account; provider_credentials
     holds the encrypted access URL and is duplicated across all accounts that share
@@ -260,7 +323,7 @@ def get_token_count(user_id="default"):
 
 
 def update_token_fields(token_id, **fields):
-    allowed = {"access_token", "session_id", "bank_name", "bank_country", "expires_at", "start_sync_date", "last_sync_at", "last_balance", "last_balance_currency", "provider_credentials", "license_seat_id", "skip_pending", "provider_account_id", "provider_connection_id"}
+    allowed = {"access_token", "session_id", "bank_name", "bank_country", "expires_at", "start_sync_date", "last_sync_at", "last_balance", "last_balance_currency", "provider_credentials", "license_seat_id", "skip_pending", "provider_account_id", "provider_connection_id", "target_token_id"}
     updates = {key: value for key, value in fields.items() if key in allowed}
     if not updates:
         return

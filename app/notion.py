@@ -168,6 +168,43 @@ def update_transaction_status(notion_page_id: str, status: str, amount: float = 
         properties["Amount"] = {"number": amount}
     _call(notion.pages.update, page_id=notion_page_id, properties=properties)
 
+def update_page(notion_page_id: str, properties: dict):
+    """Change some columns of one page (a Stripe payout row, say)."""
+    _call(_client().pages.update, page_id=notion_page_id, properties=properties)
+
+
+def archive_page(notion_page_id: str):
+    """Move one page to Notion's trash."""
+    _call(_client().pages.update, page_id=notion_page_id, archived=True)
+
+
+def page_is_live(notion_page_id: str):
+    """The page, or None when it was deleted (trashed) in Notion or is gone."""
+    try:
+        page = _call(_client().pages.retrieve, page_id=notion_page_id)
+    except HTTPResponseError as e:
+        if e.status == 404:
+            return None
+        raise
+    return None if (page.get("archived") or page.get("in_trash")) else page
+
+
+def find_money_in(amount: float, date_from: str, date_to: str, bank: str = "") -> list:
+    """Pages for money in of exactly this amount between two days (inclusive):
+    a payout already in Notion must not get a Stripe row next to it."""
+    notion = _client()
+    filters = [
+        {"property": "Amount", "number": {"equals": abs(amount)}},
+        {"property": "Date", "date": {"on_or_after": date_from}},
+        {"property": "Date", "date": {"on_or_before": date_to}},
+    ]
+    if bank:
+        filters.append({"property": "Bank", "rich_text": {"equals": bank}})
+    resp = _call(notion.databases.query, database_id=config.NOTION_DATABASE_ID,
+                 filter={"and": filters}, page_size=20)
+    return resp.get("results", [])
+
+
 # Columns Klartion writes to. The title column is handled separately because
 # every Notion database already has one (usually called "Name").
 REQUIRED_PROPERTIES = {
