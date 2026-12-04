@@ -505,18 +505,30 @@ def _claim_payout_row(landing_token_id, tx: dict):
     except (ValueError, InvalidOperation):
         return None
     currency = (tx.get("currency") or "").upper()
-    best = None
+    candidates = []
     for row in db.get_payout_rows():
         if row["token_id"] not in stripe_ids or row["done"] or not row["notion_page_id"]:
             continue
         if (row["currency"] or "").upper() != currency or _cents(row["amount"]) != cents:
             continue
         distance = abs((_day(row["date"]) - day).days)
-        if distance <= PAYOUT_MATCH_DAYS and (best is None or distance < best[0]):
-            best = (distance, row)
-    if best is None:
-        return None
-    row = best[1]
+        if distance <= PAYOUT_MATCH_DAYS:
+            candidates.append((distance, row))
+    for _, row in sorted(candidates, key=lambda c: c[0]):
+        try:
+            if notion.page_is_live(row["notion_page_id"]):
+                return _take_over(row, tx)
+        except Exception as e:
+            # Never at the deposit's cost: it is written as its own page instead.
+            logger.warning("Could not take over Stripe row %s: %s", row["key"], diag.error_name(e))
+            return None
+        # Deleted in Notion: that row is done, try the next one.
+        db.save_payout_row(row["token_id"], row["key"], row["notion_page_id"], row["date"],
+                           row["amount"], row["currency"], done=True)
+    return None
+
+
+def _take_over(row, tx):
     wording = tx.get("merchant") or ""
     if tx.get("reference") and tx["reference"] != wording:
         wording = f"{wording} · {tx['reference']}" if wording else tx["reference"]
@@ -601,17 +613,18 @@ def _apply_payout_rows(token_id, bank_name, upcoming, today, category):
             continue
         page_id = row["notion_page_id"] if row else None
         page = pages.get(key)
+        reused = None
         if page_id is None and spare:
             near = min(spare, key=lambda k: abs((_day(rows[k]["date"]) - u["date"]).days))
             if abs((_day(rows[near]["date"]) - u["date"]).days) <= PAYOUT_REUSE_DAYS:
                 spare.remove(near)
+                reused = near
                 page_id, page = rows[near]["notion_page_id"], pages.get(near)
-                db.delete_payout_row(token_id, near)
-                rows.pop(near)
                 row = {"date": None, "amount": None, "currency": None}
         if page_id is None:
             match = _already_in_notion(u, own_pages, any_merchant=(u["kind"] == "payout"))
             if match is not None:
+                own_pages.add(match["id"])
                 db.save_payout_row(token_id, key, match["id"], u["date"].isoformat(), u["amount"],
                                    u["currency"], done=True)
                 continue
@@ -633,17 +646,21 @@ def _apply_payout_rows(token_id, bank_name, upcoming, today, category):
             own_pages.add(page_id)
             added += 1
             continue
-        same = (row.get("date") == u["date"].isoformat()
+        reference = _page_text(page, "Reference")
+        theirs = bool(reference) and not reference.startswith(PAYOUT_NOTE_PREFIXES)
+        same = (not reused and row.get("date") == u["date"].isoformat()
                 and row.get("amount") is not None and _cents(row["amount"]) == _cents(u["amount"])
-                and row.get("key", key) == key and _page_text(page, "Reference") == u["note"])
+                and (theirs or reference == u["note"]))
         if not same:
             props = _payout_props(u, bank_name)
-            reference = _page_text(page, "Reference")
-            if reference and not reference.startswith(PAYOUT_NOTE_PREFIXES):
+            if theirs:
                 props.pop("Reference")  # the person wrote their own
             notion.update_page(page_id, props)
             changed += 1
         db.save_payout_row(token_id, key, page_id, u["date"].isoformat(), u["amount"], u["currency"])
+        if reused:
+            db.delete_payout_row(token_id, reused)
+            rows.pop(reused)
 
     # What's left: estimates that came to nothing (a refund) and payouts that
     # failed or were canceled. Payouts merely too old to be read stay.

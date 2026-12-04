@@ -161,6 +161,8 @@ class FakeNotion:
         return pid
 
     def update_page(self, pid, props):
+        if self.pages[pid]["archived"]:
+            raise RuntimeError("Can't edit block that is archived")
         page = self.pages[pid]
         for name, value in props.items():
             kind = next(iter(value))
@@ -421,6 +423,76 @@ class PayoutRowsTest(unittest.TestCase):
         self.assertEqual(list(self.notion.live()), [pid])
         self.assertEqual(self.notion.pages[pid]["Status"], "Cleared")
         self.assertEqual(self.notion.pages[pid]["Merchant"], "Stripe")
+
+    def test_a_deposit_whose_stripe_page_was_deleted_is_still_written(self):
+        self.stripe(self.po("po_1", 20, 4))
+        [pid] = self.notion.live()
+        self.notion.archive_page(pid)  # deleted in Notion, Stripe not synced since
+        self.bank(deposit("REF1", 20, 4))
+        [page] = self.notion.live().values()
+        self.assertEqual((page["Merchant"], page["Transaction ID"]), ("STRIPE", "REF1"))
+        self.assertTrue(db.get_payout_rows(self.stripe_id)[0]["done"])
+
+    def test_a_deposit_is_written_when_notion_refuses_the_takeover(self):
+        self.stripe(self.po("po_1", 20, 4))
+        with patch.object(notion, "update_page", side_effect=RuntimeError("Notion down")):
+            self.bank(deposit("REF1", 20, 4))
+        self.assertEqual(len(self.notion.live()), 2)
+
+    def test_a_reference_the_person_wrote_is_not_rewritten_every_sync(self):
+        self.stripe(self.po("est:2026-12-08", 5, 8, "estimate"))
+        [page] = self.notion.live().values()
+        page["Reference"] = "December course sales"
+        with patch.object(notion, "update_page", wraps=self.notion.update_page) as update:
+            self.stripe(self.po("est:2026-12-08", 5, 8, "estimate"))
+        update.assert_not_called()
+
+    def test_one_page_in_notion_answers_for_one_payout_only(self):
+        self.notion.write_transaction({"merchant": "STRIPE", "date": "2026-12-04", "amount": 20,
+                                       "direction": "in", "status": "Cleared"})
+        self.stripe(self.po("po_1", 20, 4), self.po("po_2", 20, 4))
+        self.assertEqual(len(self.notion.live()), 2)
+
+
+class NotionCallsTest(unittest.TestCase):
+    """The Notion calls Stripe payouts adds, through a stand-in client."""
+
+    def setUp(self):
+        from unittest.mock import MagicMock
+        import httpx
+        from notion_client.errors import HTTPResponseError
+        self.client = MagicMock()
+        self.HTTPResponseError, self.httpx = HTTPResponseError, httpx
+        for p in (patch.object(notion, "_client", return_value=self.client),
+                  patch.object(notion, "_MIN_GAP_SECONDS", 0),
+                  patch.object(notion.config, "NOTION_DATABASE_ID", "db1", create=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_page_is_live(self):
+        self.client.pages.retrieve.return_value = {"id": "p", "archived": False}
+        self.assertEqual(notion.page_is_live("p")["id"], "p")
+        self.client.pages.retrieve.return_value = {"id": "p", "in_trash": True}
+        self.assertIsNone(notion.page_is_live("p"))
+        response = self.httpx.Response(404, text="{}", request=self.httpx.Request("GET", "https://api.notion.com"))
+        self.client.pages.retrieve.side_effect = self.HTTPResponseError(response)
+        self.assertIsNone(notion.page_is_live("p"))
+
+    def test_find_money_in_asks_for_the_amount_and_days(self):
+        self.client.databases.query.return_value = {"results": [{"id": "p"}]}
+        self.assertEqual(notion.find_money_in(-312.4, "2026-12-01", "2026-12-07"), [{"id": "p"}])
+        kwargs = self.client.databases.query.call_args.kwargs
+        self.assertEqual(kwargs["database_id"], "db1")
+        self.assertEqual(kwargs["filter"], {"and": [
+            {"property": "Amount", "number": {"equals": 312.4}},
+            {"property": "Date", "date": {"on_or_after": "2026-12-01"}},
+            {"property": "Date", "date": {"on_or_before": "2026-12-07"}}]})
+
+    def test_update_and_archive(self):
+        notion.update_page("p", {"Status": {"select": {"name": "Cleared"}}})
+        self.client.pages.update.assert_called_with(page_id="p", properties={"Status": {"select": {"name": "Cleared"}}})
+        notion.archive_page("p")
+        self.client.pages.update.assert_called_with(page_id="p", archived=True)
 
 
 class RunOrderTest(unittest.TestCase):
