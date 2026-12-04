@@ -95,6 +95,15 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(est["amount"], Decimal("57.11"))
         self.assertEqual(est["date"], datetime.date(2026, 12, 8))  # same-day lag
 
+    def test_payouts_by_hand_are_dated_the_available_day_even_a_weekend(self):
+        # Slow payouts by hand don't move the date: it's the day the person can pay out.
+        by_hand = [payout(f"po_h{i}", 2880, (2026, 11, 22 + 3 * i), status="paid",
+                          created=(2026, 11, 20 + 3 * i), automatic=False) for i in range(3)]
+        balance = {"available": [{"amount": 1000, "currency": "eur"}], "pending": []}
+        rows = plan_upcoming([], balance, [sale(2880, (2026, 12, 2), (2026, 12, 5))], TODAY, recent=by_hand)
+        self.assertEqual([(r["date"], r["amount"]) for r in rows],
+                         [(TODAY, Decimal("10.00")), (datetime.date(2026, 12, 5), Decimal("28.80"))])
+
     def test_two_payouts_by_hand_are_not_regular(self):
         by_hand = [payout(f"po_h{i}", 2880, (2026, 11, 25 + i), status="paid",
                           created=(2026, 11, 25 + i), automatic=False) for i in range(2)]
