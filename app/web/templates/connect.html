@@ -66,6 +66,10 @@
           <div style="margin-top:8px; font-family:var(--mono); font-size:12px; color:var(--muted);">
             {% if t.sync_mode == 'balance' %}
             {{ loop.index }}. {{ t.bank_name }} <span style="font-size:10px;color:var(--hint);margin-left:4px;">balance only</span>
+            {% elif t.sync_mode == 'payouts' %}
+            {% set landing = payout_banks | selectattr('id', 'equalto', t.target_token_id) | first %}
+            {{ loop.index }}. Stripe payouts &rarr; {{ landing.bank_name if landing else 'no bank chosen' }} <span style="font-size:10px;color:var(--hint);margin-left:4px;">added ahead of the bank</span>
+            <button type="button" id="change-payouts-btn-{{ t.id }}" onclick="this.style.display='none';document.getElementById('change-payouts-form-{{ t.id }}').style.display='flex';" style="background:none;border:none;cursor:pointer;font-size:11px;color:var(--muted);text-decoration:underline;padding:0;margin-left:6px;font-family:var(--sans);">Change</button>
             {% elif t.provider == 'simplefin' %}
             {{ loop.index }}. {{ t.bank_name }} <span style="font-size:10px;color:var(--hint);margin-left:4px;">via SimpleFIN</span>
             {% else %}
@@ -74,7 +78,7 @@
           </div>
         </div>
         <div style="display:flex;gap:6px;">
-          {% if t.sync_mode != 'balance' and t.provider != 'simplefin' %}
+          {% if t.sync_mode not in ('balance', 'payouts') and t.provider != 'simplefin' %}
           <div>
             <button type="button" class="btn btn-ghost" style="font-size:11px;padding:6px 10px;" onclick="this.style.display='none';this.nextElementSibling.style.display='flex';" id="reset-btn-{{ t.id }}">Reset sync</button>
             <form method="POST" action="/reset-sync" style="display:none;gap:4px;align-items:center;" id="reset-form-{{ t.id }}" onsubmit="return confirm('Reset sync for this account? Transactions from the selected date will be re-imported on the next sync.');">
@@ -96,7 +100,23 @@
         SimpleFIN access revoked. <a href="https://bridge.simplefin.org" target="_blank" style="color:inherit; font-weight:600; text-decoration:underline;">Regenerate a setup token</a> and reconnect this account.
       </div>
       {% endif %}
-      {% if t.sync_mode != 'balance' and t.expires_at %}
+      {% if t.sync_mode == 'payouts' %}
+      <form method="POST" action="/connect/payouts-bank" id="change-payouts-form-{{ t.id }}" style="display:none;margin-top:8px;gap:4px;align-items:center;flex-wrap:wrap;"
+            onsubmit="return confirm('Send Stripe payouts to ' + this.target_token_id.options[this.target_token_id.selectedIndex].textContent + ' from the next sync? The Stripe rows no deposit has taken over yet are removed from Notion and added again for that bank.');">
+        <input type="hidden" name="token_id" value="{{ t.id }}">
+        <select name="target_token_id" required style="font-size:11px;padding:4px 6px;max-width:240px;">
+          {% for b in payout_banks %}<option value="{{ b.id }}" {% if b.id == t.target_token_id %}selected{% endif %}>{{ b.bank_name }}</option>{% endfor %}
+        </select>
+        <button type="submit" class="btn btn-ghost" style="font-size:11px;padding:6px 10px;">Save</button>
+        <button type="button" class="btn btn-ghost" style="font-size:11px;padding:6px 10px;color:var(--hint);" onclick="this.parentElement.style.display='none';document.getElementById('change-payouts-btn-{{ t.id }}').style.display='';">Cancel</button>
+      </form>
+      {% if not landing %}
+      <div style="margin-top:8px; padding:8px 10px; background:#fffbeb; border:1px solid #fde68a; border-radius:6px; font-size:11px; color:#92400e;">
+        The bank Stripe pays into isn't connected any more. Click Change and choose another one.
+      </div>
+      {% endif %}
+      {% endif %}
+      {% if t.sync_mode not in ('balance', 'payouts') and t.expires_at %}
       <div style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; font-size:11px; color:var(--hint);">
         <span>Expires {{ t.expires_at[:10] }}</span>
         <form method="POST" action="/connect/reauthorise" style="display:inline;">
@@ -107,7 +127,7 @@
         </form>
       </div>
       {% endif %}
-      {% if t.sync_mode != 'balance' %}
+      {% if t.sync_mode not in ('balance', 'payouts') %}
       <div style="margin-top:8px;">
         <form method="POST" action="/toggle-skip-pending" style="display:inline;" id="skip-pending-form-{{ t.id }}">
           <input type="hidden" name="token_id" value="{{ t.id }}">
@@ -135,6 +155,7 @@
     <div style="display:flex;gap:4px;margin-bottom:1rem;background:var(--surface);border-radius:8px;padding:3px;border:1px solid var(--border);">
       <button type="button" id="mode-bank-btn" onclick="setMode('bank')" style="flex:1;padding:8px;font-size:12px;font-weight:600;border:none;border-radius:6px;cursor:pointer;background:#37996b;color:#fff;">Bank</button>
       <button type="button" id="mode-provider-btn" onclick="setMode('provider')" style="flex:1;padding:8px;font-size:12px;font-weight:600;border:none;border-radius:6px;cursor:pointer;background:transparent;color:var(--muted);">Investment / Balance</button>
+      <button type="button" id="mode-payouts-btn" onclick="setMode('payouts')" style="flex:1;padding:8px;font-size:12px;font-weight:600;border:none;border-radius:6px;cursor:pointer;background:transparent;color:var(--muted);">Stripe payouts</button>
     </div>
     {% endif %}
 
@@ -243,6 +264,30 @@
 
       <button class="btn btn-primary" type="submit" id="provider-connect-btn" disabled style="background:var(--border); opacity:0.5;">Connect provider →</button>
     </form>
+    </div>
+    <!-- Stripe payouts mode -->
+    <div id="mode-payouts" style="display:none;">
+    {% if payout_banks %}
+    <form method="POST" id="payouts-form">
+      <input type="hidden" name="action" value="connect_payouts">
+      <div style="font-size:12px; color:var(--muted); line-height:1.6; margin-bottom:0.4rem;">Adds what Stripe is paying you to Notion, dated the day it reaches your bank. Sales still pending show as an estimate until Stripe makes the payout. When your bank's deposit comes in, it takes over the same row, so nothing shows twice.</div>
+      <label>Stripe key</label>
+      <input type="password" name="cred_api_key" id="payouts-key" placeholder="rk_live_..." autocomplete="off" required oninput="checkPayoutsReady()" style="width:100%;">
+      <div style="font-size:11px; color:var(--hint); margin-top:0.4rem;">In Stripe, go to Developers → API keys → Create secret key. Choose <b>Building your own integration</b>, then <b>Custom permissions</b>, set <b>Balance</b> and <b>Payouts</b> to Read and create the key. <a href="https://dashboard.stripe.com/apikeys/create" target="_blank" style="color:var(--muted);">Open Stripe →</a></div>
+      <label>Payouts land in</label>
+      <select name="target_token_id" id="payouts-bank" required onchange="checkPayoutsReady()" style="width:100%;">
+        {% if payout_banks | length > 1 %}<option value="">Choose a bank</option>{% endif %}
+        {% for b in payout_banks %}<option value="{{ b.id }}">{{ b.bank_name }}{% if b.bank_country %} ({{ b.bank_country }}){% endif %}</option>{% endfor %}
+      </select>
+      <div style="font-size:11px; color:var(--hint); margin-top:0.4rem;">The bank Stripe sends your money to.</div>
+      <div style="font-size:11px; color:var(--hint); margin-top:0.8rem;">Uses 1 bank slot.</div>
+      <button class="btn btn-primary" type="submit" id="payouts-connect-btn" disabled style="background:var(--border); opacity:0.5;">Connect Stripe →</button>
+    </form>
+    {% else %}
+    <div style="font-size:13px; color:var(--muted); line-height:1.6; padding:12px 14px; background:var(--surface); border:1px solid var(--border); border-radius:8px;">
+      Connect the bank Stripe pays into first (on the Bank tab). Klartion adds your Stripe payouts for that bank, and its deposit takes each one over when the money arrives.
+    </div>
+    {% endif %}
     </div>
     {% endif %}
     {% endif %}
@@ -354,27 +399,32 @@
 
   // --- Mode toggle ---
   function setMode(mode) {
-    var bankDiv = document.getElementById('mode-bank');
-    var provDiv = document.getElementById('mode-provider');
-    var bankBtn = document.getElementById('mode-bank-btn');
-    var provBtn = document.getElementById('mode-provider-btn');
-    if (!bankDiv || !provDiv) return;
-    if (mode === 'provider') {
-      bankDiv.style.display = 'none';
-      provDiv.style.display = 'block';
-      bankBtn.style.background = 'transparent';
-      bankBtn.style.color = 'var(--muted)';
-      provBtn.style.background = '#37996b';
-      provBtn.style.color = '#fff';
-    } else {
-      bankDiv.style.display = 'block';
-      provDiv.style.display = 'none';
-      bankBtn.style.background = '#37996b';
-      bankBtn.style.color = '#fff';
-      provBtn.style.background = 'transparent';
-      provBtn.style.color = 'var(--muted)';
-    }
+    if (!document.getElementById('mode-provider')) return;
+    ['bank', 'provider', 'payouts'].forEach(function (m) {
+      var div = document.getElementById('mode-' + m);
+      var btn = document.getElementById('mode-' + m + '-btn');
+      if (!div || !btn) return;
+      var on = m === mode;
+      div.style.display = on ? 'block' : 'none';
+      btn.style.background = on ? '#37996b' : 'transparent';
+      btn.style.color = on ? '#fff' : 'var(--muted)';
+    });
   }
+
+  // --- Stripe payouts ---
+  function checkPayoutsReady() {
+    var key = document.getElementById('payouts-key');
+    var bank = document.getElementById('payouts-bank');
+    var btn = document.getElementById('payouts-connect-btn');
+    if (!key || !bank || !btn) return;
+    var ready = key.value.trim().length > 10 && bank.value;
+    btn.disabled = !ready;
+    btn.style.background = ready ? '#37996b' : 'var(--border)';
+    btn.style.opacity = ready ? '1' : '0.5';
+  }
+  {% if request.args.get('mode') == 'payouts' or (request.method == 'POST' and request.form.get('action') == 'connect_payouts') %}
+  setMode('payouts');
+  {% endif %}
 
   // --- Provider credential fields ---
   var providerMeta = {{ balance_providers | tojson }};

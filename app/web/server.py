@@ -552,6 +552,14 @@ def connect():
                         threading.Thread(target=sync.run, kwargs={"trigger": "post-auth"}, daemon=True).start()
                         return redirect(url_for("connect", success=1))
 
+        elif action == "connect_payouts":
+            error = _connect_payouts(request.form)
+            if not error:
+                _start_scheduler_if_ready()
+                import threading
+                threading.Thread(target=sync.run, kwargs={"trigger": "post-auth"}, daemon=True).start()
+                return redirect(url_for("connect", success=1))
+
         elif action == "cancel":
             db.set_setting("pending_session_id", "")
             db.set_setting("pending_bank_name", "")
@@ -612,6 +620,7 @@ def connect():
         bank_slot_url=f"https://buy.stripe.com/4gM9AMg348nt2Y7185cMM04?client_reference_id={_cfg().LICENCE_KEY}",
         today=date.today().isoformat(),
         balance_providers=balance_providers,
+        payout_banks=_payout_banks(all_tokens),
         has_simplefin=has_simplefin,
         has_enablebanking=has_enablebanking,
         simplefin_subscription_lapsed=sf_lapsed,
@@ -619,6 +628,75 @@ def connect():
         simplefin_pending_resume=sf_pending_resume,
         active="bank",
     )
+
+def _payout_banks(tokens):
+    """Connected banks Stripe can pay into: not balance-only, not Stripe itself."""
+    return [t for t in tokens if t.get("sync_mode") not in ("balance", "payouts")]
+
+def _connect_payouts(form):
+    """Connect Stripe payouts to a bank already connected here.
+    Returns an error message for the page, or None once it is saved."""
+    from ..providers import get_provider
+    from ..providers.stripe_payouts import StripeKeyError
+    from .. import crypto
+    key = (form.get("cred_api_key") or "").strip()
+    target_id = (form.get("target_token_id") or "").strip()
+    if not key:
+        return "Paste your Stripe restricted key."
+    if not target_id.isdigit():
+        return "Choose the bank your Stripe payouts land in."
+    all_tokens = db.get_all_tokens()
+    target = next((t for t in _payout_banks(all_tokens) if t["id"] == int(target_id)), None)
+    if not target:
+        return "That bank isn't connected here. Choose another one."
+    if any(t.get("sync_mode") == "payouts" and t.get("target_token_id") == target["id"] for t in all_tokens):
+        return "Stripe payouts already go to that bank."
+    error = _ensure_global_bank_capacity(all_tokens, new_seats=1)
+    if error:
+        return error
+    provider = get_provider("stripe")
+    try:
+        provider.validate_credentials({"api_key": key})
+    except StripeKeyError as e:
+        return str(e)
+    except Exception as e:
+        logger.warning("Could not check the Stripe key: %s", diag.error_name(e))
+        return "Could not reach Stripe to check the key. Please try again."
+    token_id = db.save_payout_token(
+        bank_name=provider.display_name, provider="stripe",
+        provider_credentials=crypto.encrypt_credentials({"api_key": key}),
+        target_token_id=target["id"],
+    )
+    seat_error = _claim_bank_seat(db.get_token_by_id(token_id))
+    if seat_error:
+        db.clear_token_by_id(token_id)
+        return seat_error
+    logger.info("Stripe payouts now go to %s", diag.bank_label(target))
+    return None
+
+def _remove_payout_rows(token_id):
+    """Best effort: Stripe rows no deposit took over leave with the connection."""
+    try:
+        removed = sync.remove_payout_rows(token_id)
+        if removed:
+            logger.info("Removed %d Stripe rows no deposit took over", removed)
+    except Exception as e:
+        logger.warning("Could not remove Stripe payout rows: %s", diag.error_name(e))
+
+@app.route("/connect/payouts-bank", methods=["POST"])
+def change_payouts_bank():
+    """Point a Stripe payouts connection at another connected bank."""
+    token = db.get_token_by_id(int(request.form.get("token_id") or 0))
+    target_id = (request.form.get("target_token_id") or "").strip()
+    if not token or token.get("sync_mode") != "payouts" or not target_id.isdigit():
+        return redirect(url_for("connect"))
+    target = next((t for t in _payout_banks(db.get_all_tokens()) if t["id"] == int(target_id)), None)
+    if not target:
+        return redirect(url_for("connect", error="That bank isn't connected here. Choose another one."))
+    if token.get("target_token_id") != target["id"]:
+        _remove_payout_rows(token["id"])
+        db.update_token_fields(token["id"], target_token_id=target["id"])
+    return redirect(url_for("connect"))
 
 @app.route("/connect/reauthorise", methods=["POST"])
 def reauthorise():
@@ -664,6 +742,7 @@ def reauthorise():
         bank_slot_url=f"https://buy.stripe.com/4gM9AMg348nt2Y7185cMM04?client_reference_id={_cfg().LICENCE_KEY}",
         today=date.today().isoformat(),
         balance_providers=get_all_providers(),
+        payout_banks=_payout_banks(all_tokens),
         has_simplefin=has_simplefin,
         has_enablebanking=has_enablebanking,
         simplefin_subscription_lapsed=db.get_setting("simplefin_subscription_lapsed") == "1",
@@ -1317,6 +1396,9 @@ def reset_pem():
 def disconnect():
     token_id = request.form.get("token_id")
     if token_id:
+        token = db.get_token_by_id(int(token_id))
+        if token and token.get("sync_mode") == "payouts":
+            _remove_payout_rows(token["id"])
         db.clear_token_by_id(int(token_id))
     else:
         db.clear_tokens()
