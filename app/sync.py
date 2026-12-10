@@ -11,6 +11,11 @@ logger = logging.getLogger(__name__)
 _sync_lock = threading.Lock()
 # Counts for the Diagnostics "Done" line: transactions the banks sent, and how many were new.
 _stats = {"fetched": 0, "new": 0}
+# A bank can correct a booking's date after we stored it. The fingerprint holds
+# the date, so the corrected booking looks new. A stored booking up to this many
+# days away is taken as the same one when nothing else in the fetch explains it,
+# and every sync re-checks this many days so the correction is seen.
+REDATE_WINDOW_DAYS = 3
 _TRIGGERS = {"scheduled": "schedule", "manual": "manual", "catch-up": "catch-up after a restart",
              "post-auth": "after connecting a bank"}
 
@@ -318,7 +323,9 @@ def _sync_enablebanking_token(tokens: dict, category_rules: dict) -> tuple[int, 
     start_sync_date = tokens.get("start_sync_date") or db.get_setting("start_sync_date")
     if last_sync_at:
         parsed_last_sync = datetime.fromisoformat(last_sync_at.replace("Z", "+00:00") if "Z" in last_sync_at else last_sync_at)
-        date_from = (parsed_last_sync - timedelta(days=2)).strftime("%Y-%m-%d")
+        date_from = (parsed_last_sync - timedelta(days=REDATE_WINDOW_DAYS)).strftime("%Y-%m-%d")
+        if start_sync_date and start_sync_date[:10] > date_from:
+            date_from = start_sync_date[:10]
     elif start_sync_date:
         date_from = start_sync_date
     else:
@@ -374,6 +381,7 @@ def _sync_enablebanking_token(tokens: dict, category_rules: dict) -> tuple[int, 
         if t.get("access_token") and _bank_key(t) == _bank_key(tokens)
     }
     known_raw_tx_ids = set()
+    stored_by_raw = {}
     for kid in all_known:
         if kid.startswith(("simplefin:", "provider:")):
             continue
@@ -383,6 +391,7 @@ def _sync_enablebanking_token(tokens: dict, category_rules: dict) -> tuple[int, 
         owner, raw = kid[:colon], kid[colon + 1:]
         if owner in same_bank_uids or owner not in live_uids:
             known_raw_tx_ids.add(raw)
+            stored_by_raw.setdefault(raw, []).append(kid)
 
     def _already_known(t: dict) -> bool:
         # Primary key is the content fingerprint (stable across pending->booked
@@ -398,6 +407,8 @@ def _sync_enablebanking_token(tokens: dict, category_rules: dict) -> tuple[int, 
         )
 
     new_transactions = [t for t in all_transactions if not _already_known(t)]
+    new_transactions = _move_redated_bookings(account_uid, all_transactions, new_transactions,
+                                              stored_by_raw, bank_label)
     if tokens.get("skip_pending"):
         before = len(new_transactions)
         new_transactions = [t for t in new_transactions if _is_booked_status(t.get("status"))]
@@ -1136,6 +1147,76 @@ def _content_fingerprint(tx: dict) -> str:
         _counterparty_name(tx).strip().lower(),
     ]
     return "fp_" + hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:20]
+
+
+def _fingerprint_on(tx: dict, day: str) -> str:
+    """The fingerprint tx would have had if its date were day."""
+    return _content_fingerprint({**tx, "transaction_date": day})
+
+
+def _find_redated_copy(tx, account_uid, fetched_fps, fetch_start, stored_by_raw, claimed):
+    """The stored booking a bank-corrected tx used to be, or None.
+
+    Enable Banking passes on corrections: a bank can fix a booking's date after
+    the fact (their November 2026 changelog). The fingerprint holds the date,
+    so the corrected booking looks new and used to be written to Notion a
+    second time. Look for a stored, cleared booking with the same amount,
+    currency, direction and counterparty up to REDATE_WINDOW_DAYS away, nearest
+    first. Skip a day the fetch did not reach (its booking may just be outside
+    the window) or where the fetch still has that booking (it is its own: a
+    repeat purchase). Each stored booking is taken once."""
+    if not _is_booked_status(tx.get("status")):
+        return None
+    try:
+        day = datetime.strptime(_tx_date(tx)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    for distance in range(1, REDATE_WINDOW_DAYS + 1):
+        for sign in (-1, 1):
+            other = (day + timedelta(days=sign * distance)).isoformat()
+            if fetch_start is None or other < fetch_start:
+                continue
+            fp = _fingerprint_on(tx, other)
+            if fp in fetched_fps:
+                continue
+            ids = [f"{account_uid}:{fp}"] + [k for k in stored_by_raw.get(fp, [])
+                                             if k != f"{account_uid}:{fp}"]
+            for kid in ids:
+                if kid in claimed:
+                    continue
+                row = db.get_transaction(kid)
+                if row and row.get("status") == "cleared" and row.get("notion_page_id"):
+                    return row
+    return None
+
+
+def _move_redated_bookings(account_uid, all_transactions, new_transactions, stored_by_raw, bank_label):
+    """Move stored bookings whose date the bank corrected instead of writing
+    them again; returns the transactions still new."""
+    if not new_transactions:
+        return new_transactions
+    fetched_fps = {_canonical_tx_id(t) for t in all_transactions}
+    days = [_tx_date(t)[:10] for t in all_transactions if _tx_date(t)]
+    fetch_start = min(days) if days else None
+    claimed = set()
+    still_new = []
+    for tx in new_transactions:
+        row = _find_redated_copy(tx, account_uid, fetched_fps, fetch_start, stored_by_raw, claimed)
+        if row is None:
+            still_new.append(tx)
+            continue
+        new_day = _tx_date(tx)[:10]
+        try:
+            notion.update_page(row["notion_page_id"], {"Date": {"date": {"start": new_day}}})
+        except Exception as e:
+            logger.warning("%s: could not move a corrected booking to %s: %s", bank_label, new_day, e)
+            still_new.append(tx)
+            continue
+        claimed.add(row["tx_id"])
+        db.rekey_transaction(row["tx_id"], _scoped_canonical_tx_id(account_uid, tx))
+        logger.info("%s: bank corrected a booking's date to %s; moved the existing page",
+                    bank_label, new_day)
+    return still_new
 
 
 def _canonical_tx_id(tx: dict) -> str:
