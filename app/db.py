@@ -196,6 +196,26 @@ def get_known_tx_ids(user_id="default", tx_id_prefix=None):
     conn.close()
     return {r["tx_id"] for r in rows}
 
+def get_transaction(tx_id, user_id="default"):
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT tx_id, notion_page_id, status FROM transactions WHERE user_id = ? AND tx_id = ?",
+        (user_id, tx_id)
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def rekey_transaction(old_tx_id, new_tx_id, user_id="default"):
+    """Give a stored transaction a new id (the bank changed its date, so its
+    fingerprint changed). No-op if the new id is already taken."""
+    conn = get_conn()
+    conn.execute(
+        "UPDATE OR IGNORE transactions SET tx_id = ? WHERE user_id = ? AND tx_id = ?",
+        (new_tx_id, user_id, old_tx_id)
+    )
+    conn.commit()
+    conn.close()
+
 def upsert_transaction(tx_id, notion_page_id, status, user_id="default"):
     conn = get_conn()
     conn.execute("""
