@@ -487,6 +487,38 @@ class PayoutRowsTest(unittest.TestCase):
         self.stripe(self.po("po_1", 20, 4), self.po("po_2", 20, 4))
         self.assertEqual(len(self.notion.live()), 2)
 
+    def test_deposit_that_took_over_the_estimate_is_the_payout(self):
+        """Banks sync before Stripe, so a same-day payout's deposit can take over
+        the estimate before Stripe is seen to have made the payout."""
+        self.stripe(self.po("est:2026-12-04", 38.49, 4, "estimate"))
+        self.bank(deposit("REF1", 38.49, 4))
+        [pid] = self.notion.live()
+        self.stripe(self.po("po_1", 38.49, 4))
+        self.assertEqual(list(self.notion.live()), [pid])
+        # That page now stands for po_1: a second equal payout gets its own, and
+        # so does a new estimate.
+        self.stripe(self.po("po_1", 38.49, 4), self.po("po_2", 38.49, 5),
+                    self.po("est:2026-12-06", 38.49, 6, "estimate"))
+        self.assertEqual(len(self.notion.live()), 3)
+
+    def test_a_new_estimate_of_the_same_amount_still_shows(self):
+        self.stripe(self.po("est:2026-12-04", 38.49, 4, "estimate"))
+        self.bank(deposit("REF1", 38.49, 4))
+        self.stripe(self.po("est:2026-12-06", 38.49, 6, "estimate"))
+        self.assertEqual(len(self.notion.live()), 2)
+
+    def test_a_double_left_by_an_earlier_version_is_removed(self):
+        self.stripe(self.po("est:2026-12-04", 38.49, 4, "estimate"))
+        self.bank(deposit("REF1", 38.49, 4))
+        [pid] = self.notion.live()
+        extra = self.notion.write_transaction({"merchant": "Stripe", "date": "2026-12-04",
+                                               "amount": 38.49, "direction": "in", "status": "Expected",
+                                               "reference": "Stripe payout on its way, arrives 4 Dec"})
+        db.save_payout_row(self.stripe_id, "po_1", extra, "2026-12-04", Decimal("38.49"), "EUR")
+        self.today = datetime.date(2026, 12, 6)
+        self.stripe()
+        self.assertEqual(list(self.notion.live()), [pid])
+
 
 class NotionCallsTest(unittest.TestCase):
     """The Notion calls Stripe payouts adds, through a stand-in client."""
