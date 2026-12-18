@@ -610,6 +610,11 @@ def _apply_payout_rows(token_id, bank_name, upcoming, today, category):
         else:
             pages[key] = page if isinstance(page, dict) else {}
     own_pages = {r["notion_page_id"] for r in rows.values() if r["notion_page_id"]}
+    # Pages that already stand for a payout. An estimate a deposit took over
+    # does not yet: banks sync first, so the deposit can arrive before Stripe is
+    # seen to have made the payout, and that payout must find its page.
+    paid_out = {r["notion_page_id"] for k, r in rows.items()
+                if r["notion_page_id"] and not (k.startswith("est:") and r["done"])}
 
     added = changed = removed = 0
     wanted = {u["key"]: u for u in upcoming if u["kind"] != "gone"}
@@ -633,9 +638,11 @@ def _apply_payout_rows(token_id, bank_name, upcoming, today, category):
                 page_id, page = rows[near]["notion_page_id"], pages.get(near)
                 row = {"date": None, "amount": None, "currency": None}
         if page_id is None:
-            match = _already_in_notion(u, own_pages, any_merchant=(u["kind"] == "payout"))
+            is_payout = u["kind"] == "payout"
+            match = _already_in_notion(u, paid_out if is_payout else own_pages, any_merchant=is_payout)
             if match is not None:
                 own_pages.add(match["id"])
+                paid_out.add(match["id"])
                 db.save_payout_row(token_id, key, match["id"], u["date"].isoformat(), u["amount"],
                                    u["currency"], done=True)
                 continue
@@ -655,6 +662,7 @@ def _apply_payout_rows(token_id, bank_name, upcoming, today, category):
             # but not remembered would get a twin on the next sync.
             db.save_payout_row(token_id, key, page_id, u["date"].isoformat(), u["amount"], u["currency"])
             own_pages.add(page_id)
+            paid_out.add(page_id)
             added += 1
             continue
         reference = _page_text(page, "Reference")
@@ -691,9 +699,11 @@ def _apply_payout_rows(token_id, bank_name, upcoming, today, category):
         if _day(row["date"]) >= today:
             continue
         u = {"amount": Decimal(row["amount"]), "date": _day(row["date"])}
-        if _already_in_notion(u, own_pages, any_merchant=True) is not None:
+        deposit = _already_in_notion(u, paid_out, any_merchant=True)
+        if deposit is not None:
+            paid_out.add(deposit["id"])
             notion.archive_page(row["notion_page_id"])
-            db.save_payout_row(token_id, key, row["notion_page_id"], row["date"], row["amount"],
+            db.save_payout_row(token_id, key, deposit["id"], row["date"], row["amount"],
                                row["currency"], done=True)
             removed += 1
 
